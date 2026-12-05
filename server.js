@@ -4,7 +4,9 @@ const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 
 const ROOT = __dirname;
-const DATA_DIR = path.join(ROOT, 'data');
+
+const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
+
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 const MIME_TYPES = {
