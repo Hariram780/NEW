@@ -412,6 +412,10 @@
   }
 
   var persistOk = true;
+  var backendReady = false;
+  var backendOnline = null;
+  var backendChangeVersion = 0;
+  var backendWriteQueue = Promise.resolve();
 
   function readStore(key) {
     try {
@@ -423,6 +427,7 @@
   }
 
   function writeStore(list) {
+    backendChangeVersion += 1;
     try {
       var serializable = list.map(function (item) {
         var copy = sanitizeNote(item);
@@ -431,6 +436,7 @@
       });
       localStorage.setItem(STORAGE_KEY, JSON.stringify(serializable));
       persistOk = true;
+      if (backendReady) queueBackendSave(serializable);
       return true;
     } catch (err) {
       // If storage quota is exceeded by large attached files, retry stripping oversized mediaDataUrl
@@ -445,12 +451,65 @@
         });
         localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
         persistOk = true;
+        if (backendReady) queueBackendSave(slim);
         return true;
       } catch (err2) {
         persistOk = false;
         return false;
       }
     }
+  }
+
+  function queueBackendSave(items) {
+    var snapshot = JSON.stringify(items);
+    backendWriteQueue = backendWriteQueue.then(function () {
+      return fetch("/api/items", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: snapshot
+      }).then(function (response) {
+        if (!response.ok) throw new Error("Backend save failed.");
+        backendOnline = true;
+        showStorageWarning();
+      });
+    }).catch(function () {
+      backendOnline = false;
+      showStorageWarning();
+    });
+  }
+
+  function connectBackend() {
+    var startingVersion = backendChangeVersion;
+    fetch("/api/items").then(function (response) {
+      if (!response.ok) throw new Error("Backend unavailable.");
+      return response.json();
+    }).then(function (remoteItems) {
+      if (!Array.isArray(remoteItems)) throw new Error("Invalid backend response.");
+      backendOnline = true;
+      backendReady = true;
+      if (backendChangeVersion !== startingVersion) {
+        queueBackendSave(notes);
+      } else if (remoteItems.length) {
+        notes = remoteItems.filter(isNote).map(sanitizeNote).filter(function (note) {
+          return note.title && note.project && (note.body || note.fileName);
+        });
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(notes));
+          persistOk = true;
+        } catch (err) {
+          persistOk = false;
+        }
+        fillProjects();
+        renderStats();
+        renderLibrary();
+      } else {
+        queueBackendSave(notes);
+      }
+      showStorageWarning();
+    }).catch(function () {
+      backendOnline = false;
+      showStorageWarning();
+    });
   }
 
   function writeKey(key, value) {
@@ -548,6 +607,8 @@
   var currentTopAnswer = null;
   var currentModalNoteId = null;
   var recentHistory = [];
+  var aiChatHistory = [];
+  var aiChatAttachment = null;
 
   var questionInput;
   var clearQuestionBtn;
@@ -688,6 +749,14 @@
     editError = document.getElementById("edit-error");
     toastRegion = document.getElementById("toast-region");
 
+    document.getElementById("ai-chat-form").addEventListener("submit", onAiChatSubmit);
+    document.getElementById("new-ai-chat").addEventListener("click", clearAiChat);
+    document.getElementById("ai-chat-attach").addEventListener("click", function () {
+      document.getElementById("ai-chat-file").click();
+    });
+    document.getElementById("ai-chat-file").addEventListener("change", onAiChatFileSelect);
+    document.getElementById("ai-chat-remove-file").addEventListener("click", clearAiChatAttachment);
+
     document.getElementById("ask-form").addEventListener("submit", function (event) {
       event.preventDefault();
       ask(questionInput.value);
@@ -818,6 +887,7 @@
     renderStats();
     renderHistory();
     renderLibrary();
+    connectBackend();
   }
 
   function applySavedTheme() {
@@ -863,7 +933,187 @@
     }, 2600);
   }
 
+  function renderAiChat() {
+    var container = document.getElementById("ai-chat-messages");
+    container.replaceChildren();
+    if (!aiChatHistory.length) {
+      var hint = document.createElement("p");
+      hint.className = "hint";
+      hint.textContent = "Start a conversation with Echo AI.";
+      container.appendChild(hint);
+      return;
+    }
+    aiChatHistory.forEach(function (message, index) {
+      var bubble = document.createElement("article");
+      bubble.className = "ai-chat-message " + (message.role === "user" ? "is-user" : "is-assistant");
+      var speaker = document.createElement("strong");
+      speaker.className = "ai-chat-speaker";
+      speaker.textContent = message.role === "user" ? "You" : "Echo AI";
+      var content = document.createElement("p");
+      content.textContent = message.content;
+      bubble.append(speaker, content);
+      if (message.role === "assistant") {
+        var previousMessage = aiChatHistory[index - 1];
+        var question = previousMessage && previousMessage.role === "user" ? previousMessage.content : "";
+        var pdfButton = document.createElement("button");
+        pdfButton.type = "button";
+        pdfButton.className = "btn-ghost btn-sm ai-chat-pdf-action";
+        pdfButton.textContent = "Save as PDF";
+        pdfButton.addEventListener("click", function () {
+          printAiReply(question, message.content);
+        });
+        bubble.appendChild(pdfButton);
+      }
+      container.appendChild(bubble);
+    });
+    container.scrollTop = container.scrollHeight;
+  }
+
+  function escapeHtml(text) {
+    return String(text || "").replace(/[&<>\"']/g, function (character) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[character];
+    });
+  }
+
+  function printAiReply(question, answer) {
+    var printWindow = window.open("", "_blank");
+    if (!printWindow) {
+      document.getElementById("ai-chat-status").textContent = "Allow pop-ups for this site, then choose Save as PDF again.";
+      return;
+    }
+    var attachmentMatch = /\[Attached file: ([^\]]+)\]/.exec(question || "");
+    var cleanQuestion = String(question || "").replace(/\s*\[Attached file: [^\]]+\]/, "").trim();
+    var attachmentLine = attachmentMatch
+      ? "<p class=\"attachment\"><strong>Attached file:</strong> " + escapeHtml(attachmentMatch[1]) + "</p>"
+      : "";
+    var html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Echo AI answer</title>"
+      + "<style>@page{size:A4;margin:20mm}*{box-sizing:border-box}body{font:12pt/1.6 Arial,'Nirmala UI',sans-serif;color:#1f1a15;max-width:760px;margin:0 auto}h1{font-size:22pt;color:#1f4438;margin:0 0 4px}h2{font-size:13pt;color:#1f4438;margin:24px 0 6px}.date{color:#5a5046;font-size:10pt;margin:0 0 20px}.answer,.question{white-space:pre-wrap;overflow-wrap:anywhere}.attachment{font-size:10pt;color:#5a5046}footer{border-top:1px solid #d9cfbe;margin-top:30px;padding-top:10px;color:#5a5046;font-size:9pt}@media print{body{max-width:none}}</style></head><body>"
+      + "<h1>Echo AI Answer</h1><p class=\"date\">Created " + escapeHtml(new Date().toLocaleString()) + "</p>"
+      + "<h2>Your question</h2><div class=\"question\">" + escapeHtml(cleanQuestion || "(No question recorded)") + "</div>"
+      + attachmentLine + "<h2>AI response</h2><div class=\"answer\">" + escapeHtml(answer) + "</div>"
+      + "<footer>Generated by Echo AI Chat</footer></body></html>";
+    printWindow.document.open();
+    printWindow.document.write(html);
+    printWindow.document.close();
+    setTimeout(function () {
+      printWindow.focus();
+      printWindow.print();
+    }, 300);
+    document.getElementById("ai-chat-status").textContent = "In the print window, choose Save as PDF.";
+  }
+
+  function clearAiChat() {
+    aiChatHistory = [];
+    clearAiChatAttachment();
+    document.getElementById("ai-chat-status").textContent = "";
+    renderAiChat();
+  }
+
+  function clearAiChatAttachment() {
+    aiChatAttachment = null;
+    var fileInput = document.getElementById("ai-chat-file");
+    var fileName = document.getElementById("ai-chat-attachment-name");
+    var removeButton = document.getElementById("ai-chat-remove-file");
+    fileInput.value = "";
+    fileName.textContent = "";
+    fileName.classList.add("is-hidden");
+    removeButton.classList.add("is-hidden");
+  }
+
+  function onAiChatFileSelect(event) {
+    var file = event.target.files && event.target.files[0];
+    if (!file) return;
+    var isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+    var isImage = ["image/png", "image/jpeg", "image/webp"].indexOf(file.type) !== -1;
+    if (!isPdf && !isImage) {
+      document.getElementById("ai-chat-status").textContent = "Choose a PDF, PNG, JPG, or WebP image.";
+      event.target.value = "";
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      document.getElementById("ai-chat-status").textContent = "Keep the PDF or image under 8 MB.";
+      event.target.value = "";
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var dataUrl = String(reader.result || "");
+      var base64 = dataUrl.indexOf(",") === -1 ? "" : dataUrl.slice(dataUrl.indexOf(",") + 1);
+      if (!base64 || (!isPdf && !dataUrl.startsWith("data:image/"))) {
+        document.getElementById("ai-chat-status").textContent = "Could not read that file. Try another one.";
+        return;
+      }
+      aiChatAttachment = {
+        name: file.name.slice(0, 200),
+        isPdf: isPdf,
+        dataUrl: isPdf ? "data:application/pdf;base64," + base64 : dataUrl
+      };
+      var fileName = document.getElementById("ai-chat-attachment-name");
+      fileName.textContent = "Attached: " + aiChatAttachment.name + " (kept for this chat)";
+      fileName.classList.remove("is-hidden");
+      document.getElementById("ai-chat-remove-file").classList.remove("is-hidden");
+      document.getElementById("ai-chat-status").textContent = "";
+    };
+    reader.onerror = function () {
+      document.getElementById("ai-chat-status").textContent = "Could not read that file. Try another one.";
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function onAiChatSubmit(event) {
+    event.preventDefault();
+    var input = document.getElementById("ai-chat-input");
+    var sendButton = document.getElementById("ai-chat-send");
+    var status = document.getElementById("ai-chat-status");
+    var message = input.value.trim();
+    if (!message || sendButton.disabled) return;
+
+    var attachment = aiChatAttachment;
+    var historyText = message + (attachment ? " [Attached file: " + attachment.name + "]" : "");
+    aiChatHistory.push({ role: "user", content: historyText });
+    if (aiChatHistory.length > 20) aiChatHistory = aiChatHistory.slice(-20);
+    input.value = "";
+    renderAiChat();
+    sendButton.disabled = true;
+    status.textContent = "Echo AI is thinking...";
+
+    var requestHistory = aiChatHistory.slice(0, -1);
+    var currentContent = [{ type: "text", text: message }];
+    if (attachment && attachment.isPdf) {
+      currentContent.push({ type: "file", file: { file_data: attachment.dataUrl, filename: attachment.name } });
+    } else if (attachment) {
+      currentContent.push({ type: "image_url", image_url: { url: attachment.dataUrl, detail: "auto" } });
+    }
+    requestHistory.push({ role: "user", content: currentContent });
+
+    fetch("/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: requestHistory })
+    }).then(function (response) {
+      return response.json().then(function (data) {
+        if (!response.ok) throw new Error(data.error || "Could not get a reply.");
+        return data;
+      });
+    }).then(function (data) {
+      aiChatHistory.push({ role: "assistant", content: data.reply });
+      if (aiChatHistory.length > 20) aiChatHistory = aiChatHistory.slice(-20);
+      renderAiChat();
+      status.textContent = "";
+    }).catch(function (error) {
+      status.textContent = error.message || "Could not reach Echo AI. Try again.";
+    }).finally(function () {
+      sendButton.disabled = false;
+      input.focus();
+    });
+  }
+
   function showStorageWarning() {
+    if (backendOnline === false) {
+      storageWarning.classList.remove("is-hidden");
+      storageWarning.textContent = "Backend offline. Changes are saved in this browser until the server is available.";
+      return;
+    }
     if (persistOk) {
       storageWarning.classList.add("is-hidden");
       storageWarning.textContent = "";

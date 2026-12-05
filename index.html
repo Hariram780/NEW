@@ -111,6 +111,32 @@
           </div>
         </section>
 
+        <section class="card ai-chat-card" aria-labelledby="ai-chat-heading">
+          <div class="card-head">
+            <h2 id="ai-chat-heading">Echo AI Chat</h2>
+            <button type="button" id="new-ai-chat" class="btn-ghost btn-sm">New chat</button>
+          </div>
+          <p class="help">Ask general questions and chat with the Adaption model.</p>
+          <div id="ai-chat-messages" class="ai-chat-messages" aria-live="polite">
+            <p class="hint">Start a conversation with Echo AI.</p>
+          </div>
+          <form id="ai-chat-form" autocomplete="off">
+            <label for="ai-chat-input">Your message</label>
+            <div class="ai-chat-compose">
+              <textarea id="ai-chat-input" rows="3" maxlength="4000" placeholder="Type a message..."></textarea>
+              <div class="ai-chat-actions">
+                <input id="ai-chat-file" class="sr-only" type="file" accept=".pdf,application/pdf,image/png,image/jpeg,image/webp">
+                <button type="button" id="ai-chat-attach" class="btn-ghost">Attach PDF or image</button>
+                <span id="ai-chat-attachment-name" class="help is-hidden"></span>
+                <button type="button" id="ai-chat-remove-file" class="btn-link is-hidden">Remove file</button>
+                <button type="submit" id="ai-chat-send" class="btn-primary">Send</button>
+              </div>
+            </div>
+          </form>
+          <p id="ai-chat-status" class="help" role="status"></p>
+          <p class="help">Messages and attached PDFs or images are sent to Adaption to generate replies. Avoid sharing passwords or private personal information. Chat history and attachments stay in this tab and clear when you refresh.</p>
+        </section>
+
         <section class="card answer-card" aria-labelledby="answer-heading">
           <div class="card-head">
             <h2 id="answer-heading">Top Match</h2>
